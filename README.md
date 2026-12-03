@@ -151,6 +151,41 @@ shape (402, a payment header, the server settles) but is not wire-compatible
 with an x402 facilitator. The agent and the API are in
 [`examples/agent`](examples/agent/).
 
+## Log in to an anchor (SEP-10)
+
+Anchors and other Stellar services sign users in with a SEP-10 challenge. To
+log the group in:
+1. Fetch the server's challenge.
+2. Sign it through `/v1/sign` with `"submit": false`.
+3. Post the signed envelope back.
+
+The coordinator treats it like any other transaction. Each signer decides,
+and needs Tessera v0.3.0 or later with the server listed under `[[sep10]]` in
+its policy. See the
+[signer docs](https://github.com/Use-Tessera/tessera#log-in-to-anchors-and-wallets-sep-10).
+
+[`scripts/sep10-demo.sh`](scripts/sep10-demo.sh) runs the whole thing against
+SDF's reference anchor, `testanchor.stellar.org`, which publishes its signing
+key in its `stellar.toml`. Run on 2026-12-03:
+
+```text
+==> asking testanchor.stellar.org for a challenge
+    source      GCHLHDBOKG2JWMJQBTLSL5XG6NO7ESXI2TAQKZXCXWXB5WI2X6W233PR
+    op 0        manage_data  [as GCJ4M2NQHQPLWT3QXS6BTUF3SYPJVCL54TSJDMWXUYMQYQ5A2WPMJYO6]
+    op 1        manage_data
+==> a signer without [[sep10]] refuses it
+    REFUSED
+      - transaction has sequence number 0, so it can only be a SEP-10 challenge, and this policy does not allow signing them (add a [[sep10]] section)
+==> the group signs it (2 of 3 signers; nothing is submitted)
+==> sending it back to testanchor.stellar.org
+    session token for GCJ4M2NQHQPLWT3QXS6BTUF3SYPJVCL54TSJDMWXUYMQYQ5A2WPMJYO6, issued by https://testanchor.stellar.org/auth
+==> logged in
+```
+
+With that token the group can use the anchor's SEP-6, SEP-24 or SEP-31
+endpoints like any other account, while every payment those flows produce still
+goes through the signers' limits.
+
 ## Audit log
 
 Every attempt, signed, refused or failed, is appended to `audit_log` as a JSON
