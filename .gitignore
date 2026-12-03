@@ -1,3 +1,5 @@
 /tessera-coordinator
 /tessera-coordinator.exe
 audit.jsonl
+__pycache__/
+*.pyc
