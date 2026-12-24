@@ -46,6 +46,48 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Group" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+  /v1/audit:
+    get:
+      summary: Read records from the hash-chained audit log
+      description: |
+        Returns audit records with sequence numbers strictly greater than
+        `after`, ordered ascending, together with whether the full hash chain
+        verified from genesis. Requires the operator token (`operator_token_env`).
+      security:
+        - operatorBearer: []
+      parameters:
+        - name: after
+          in: query
+          required: false
+          description: Return records with `seq > after`.
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: limit
+          in: query
+          required: false
+          description: Maximum number of records to return.
+          schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+      responses:
+        "200":
+          description: Audit records and full-chain verification status.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditPage" }
+        "400":
+          description: "`after` or `limit` is out of range."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403":
+          description: Operator token is required or not configured.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+        "500":
+          description: The audit log could not be read from disk.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
   /v1/sign:
     post:
       summary: Sign a transaction, optionally submitting it
@@ -155,7 +197,47 @@ components:
       type: http
       scheme: bearer
       description: The token named by `api_token_env`.
+    operatorBearer:
+      type: http
+      scheme: bearer
+      description: The operator token named by `operator_token_env`.
   schemas:
+    AuditRecord:
+      type: object
+      required: [seq, time, session, tx_hash, outcome, prev, hash]
+      properties:
+        seq: { type: integer, minimum: 1 }
+        time: { type: string, format: date-time }
+        session: { type: string }
+        kind: { type: string, enum: [transaction, authorization] }
+        tx_hash: { type: string }
+        outcome: { type: string, enum: [signed, refused, failed] }
+        signers: { $ref: "#/components/schemas/Identifiers" }
+        refusals:
+          type: object
+          additionalProperties:
+            type: array
+            items: { type: string }
+        error: { type: string }
+        submitted: { type: string }
+        prev: { $ref: "#/components/schemas/Hash" }
+        hash: { $ref: "#/components/schemas/Hash" }
+    AuditPage:
+      type: object
+      required: [records, verified, has_more]
+      properties:
+        records:
+          type: array
+          items: { $ref: "#/components/schemas/AuditRecord" }
+        verified:
+          type: boolean
+          description: Whether the full audit log hash chain verified from genesis.
+        verify_error:
+          type: string
+          description: Chain verification failure details when `verified` is false.
+        has_more:
+          type: boolean
+          description: True when further records exist after this page.
     Hash:
       type: string
       pattern: "^[0-9a-f]{64}$"

@@ -89,6 +89,47 @@ func (l *Log) Append(r Record) (Record, error) {
 	return r, nil
 }
 
+// Page is a slice of audit records together with full-chain verification.
+type Page struct {
+	Records     []Record `json:"records"`
+	Verified    bool     `json:"verified"`
+	VerifyError string   `json:"verify_error,omitempty"`
+	HasMore     bool     `json:"has_more"`
+}
+
+// Page reads the log under the append lock, verifies the full chain from
+// genesis, and returns up to limit records with Seq > after.
+func (l *Log) Page(after uint64, limit int) (Page, error) {
+	if l == nil {
+		return Page{Records: []Record{}, Verified: true}, nil
+	}
+	l.mu.Lock()
+	recs, err := Read(l.path)
+	l.mu.Unlock()
+	if errors.Is(err, os.ErrNotExist) {
+		return Page{Records: []Record{}, Verified: true}, nil
+	}
+	if err != nil {
+		return Page{}, err
+	}
+	p := Page{Records: []Record{}, Verified: true}
+	if verr := Verify(recs); verr != nil {
+		p.Verified = false
+		p.VerifyError = verr.Error()
+	}
+	for _, r := range recs {
+		if r.Seq <= after {
+			continue
+		}
+		if len(p.Records) == limit {
+			p.HasMore = true
+			break
+		}
+		p.Records = append(p.Records, r)
+	}
+	return p, nil
+}
+
 // Read loads every record in a log file.
 func Read(path string) ([]Record, error) {
 	f, err := os.Open(path) //nolint:gosec // G304: the operator names the audit log

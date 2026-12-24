@@ -9,12 +9,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Use-Tessera/tessera-coordinator/internal/api"
+	"github.com/Use-Tessera/tessera-coordinator/internal/audit"
 	"github.com/Use-Tessera/tessera-coordinator/internal/coordinator"
 	"github.com/Use-Tessera/tessera-coordinator/internal/submit"
 	"github.com/Use-Tessera/tessera-coordinator/internal/testsigner"
@@ -296,5 +299,121 @@ func TestRefusalsReplayButServerErrorsDoNot(t *testing.T) {
 	signWithKey(t, down, "retry-me", tr.Envelope)
 	if code, _, replayed := signWithKey(t, down, "retry-me", tr.Envelope); code != http.StatusServiceUnavailable || replayed {
 		t.Fatalf("a 503 must be retried, not replayed: %d %v", code, replayed)
+	}
+}
+
+const operatorToken = "operator-token"
+
+func auditServer(t *testing.T, opToken string) (*httptest.Server, string, *audit.Log) {
+	t.Helper()
+	tr := testsigner.Load(t, "../../testdata/transcript.json")
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	log, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	co, err := coordinator.New(context.Background(), tr.Network, testsigner.Group(t, tr), log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &api.Server{
+		Coordinator:   co,
+		Token:         token,
+		OperatorToken: opToken,
+		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	srv := httptest.NewServer(s.Handler())
+	t.Cleanup(srv.Close)
+	return srv, auditPath, log
+}
+
+func TestAuditEndpointRequiresOperatorToken(t *testing.T) {
+	srv, _, _ := auditServer(t, operatorToken)
+	for name, c := range map[string]struct {
+		auth string
+		want int
+	}{
+		"missing token": {"", http.StatusUnauthorized},
+		"wrong token":   {"nope", http.StatusUnauthorized},
+		"app token":     {token, http.StatusForbidden},
+		"operator":      {operatorToken, http.StatusOK},
+	} {
+		if code, out := call(t, srv, "GET", "/v1/audit", c.auth, nil); code != c.want {
+			t.Errorf("%s: status %d, want %d (%v)", name, code, c.want, out)
+		}
+	}
+
+	unconfigured, _, _ := auditServer(t, "")
+	if code, out := call(t, unconfigured, "GET", "/v1/audit", token, nil); code != http.StatusForbidden {
+		t.Fatalf("app token without operator token configured: status %d (%v)", code, out)
+	}
+	if code, out := call(t, unconfigured, "GET", "/v1/audit", "anything", nil); code != http.StatusForbidden {
+		t.Fatalf("unconfigured operator token must stay disabled: status %d (%v)", code, out)
+	}
+}
+
+func TestAuditEndpointPagesAndReportsChainVerification(t *testing.T) {
+	srv, auditPath, log := auditServer(t, operatorToken)
+
+	code, empty := call(t, srv, "GET", "/v1/audit", operatorToken, nil)
+	if code != http.StatusOK || empty["verified"] != true || empty["has_more"] != false || len(empty["records"].([]any)) != 0 {
+		t.Fatalf("empty log: status %d: %v", code, empty)
+	}
+
+	for _, outcome := range []string{"signed", "refused", "signed", "failed", "signed"} {
+		if _, err := log.Append(audit.Record{
+			Time:    time.Unix(1_700_000_000, 0).UTC(),
+			Session: "s1",
+			Kind:    "transaction",
+			TxHash:  strings.Repeat("a", 64),
+			Outcome: outcome,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	code, p1 := call(t, srv, "GET", "/v1/audit?limit=2", operatorToken, nil)
+	recs1 := p1["records"].([]any)
+	if code != http.StatusOK || p1["verified"] != true || p1["has_more"] != true || len(recs1) != 2 {
+		t.Fatalf("page 1: status %d: %v", code, p1)
+	}
+	if recs1[0].(map[string]any)["seq"].(float64) != 1 || recs1[1].(map[string]any)["seq"].(float64) != 2 {
+		t.Fatalf("unexpected page 1 seqs: %v", recs1)
+	}
+
+	code, p2 := call(t, srv, "GET", "/v1/audit?after=2&limit=2", operatorToken, nil)
+	recs2 := p2["records"].([]any)
+	if code != http.StatusOK || p2["verified"] != true || p2["has_more"] != true || len(recs2) != 2 {
+		t.Fatalf("page 2: status %d: %v", code, p2)
+	}
+	if recs2[0].(map[string]any)["seq"].(float64) != 3 || recs2[1].(map[string]any)["seq"].(float64) != 4 {
+		t.Fatalf("unexpected page 2 seqs: %v", recs2)
+	}
+
+	code, p3 := call(t, srv, "GET", "/v1/audit?after=4&limit=2", operatorToken, nil)
+	recs3 := p3["records"].([]any)
+	if code != http.StatusOK || p3["verified"] != true || p3["has_more"] != false || len(recs3) != 1 {
+		t.Fatalf("page 3: status %d: %v", code, p3)
+	}
+	if recs3[0].(map[string]any)["seq"].(float64) != 5 {
+		t.Fatalf("unexpected page 3 seqs: %v", recs3)
+	}
+
+	for _, bad := range []string{"after=-1", "after=abc", "limit=0", "limit=-5", "limit=1001", "limit=abc"} {
+		if code, out := call(t, srv, "GET", "/v1/audit?"+bad, operatorToken, nil); code != http.StatusBadRequest {
+			t.Errorf("bad query %s: status %d (%v)", bad, code, out)
+		}
+	}
+
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(auditPath, []byte(strings.Replace(string(raw), `"refused"`, `"signed"`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, broken := call(t, srv, "GET", "/v1/audit?after=3&limit=10", operatorToken, nil)
+	if code != http.StatusOK || broken["verified"] != false || broken["verify_error"] == "" {
+		t.Fatalf("tampered chain must report verified=false: status %d: %v", code, broken)
 	}
 }
