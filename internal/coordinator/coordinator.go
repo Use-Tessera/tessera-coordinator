@@ -53,15 +53,20 @@ type Member struct {
 	Info   signer.Info
 }
 
+// DefaultMaxAttempts bounds how many fresh sessions Coordinator tries when
+// a chosen signer fails round 2 with a non-refusal error (such as a timeout).
+const DefaultMaxAttempts = 3
+
 // Coordinator signs transactions for one Tessera group.
 type Coordinator struct {
-	Network   string
-	Account   string
-	Threshold int
-	GroupKey  ed25519.PublicKey
-	Members   []Member
-	Audit     *audit.Log
-	Timeout   time.Duration
+	Network     string
+	Account     string
+	Threshold   int
+	GroupKey    ed25519.PublicKey
+	Members     []Member
+	Audit       *audit.Log
+	Timeout     time.Duration
+	MaxAttempts int
 }
 
 // New contacts every signer, checks that they agree on the group, account,
@@ -79,7 +84,7 @@ func New(ctx context.Context, passphrase string, clients []*signer.Client, log *
 	}
 	wg.Wait()
 
-	co := &Coordinator{Network: passphrase, Audit: log, Timeout: 20 * time.Second}
+	co := &Coordinator{Network: passphrase, Audit: log, Timeout: 20 * time.Second, MaxAttempts: DefaultMaxAttempts}
 	seen := map[string]bool{}
 	for i, info := range infos {
 		if errs[i] != nil {
@@ -133,12 +138,11 @@ func (co *Coordinator) Sign(ctx context.Context, envelope string) (*Result, erro
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrBadEnvelope, err)
 	}
-	session := newSession()
 	ctx, cancel := context.WithTimeout(ctx, co.Timeout)
 	defer cancel()
 
-	signed, ids, err := co.run(ctx, session, job{
-		round2: func(ctx context.Context, c *signer.Client, commitments map[string]string) (string, error) {
+	session, signed, ids, err := co.run(ctx, job{
+		round2: func(ctx context.Context, session string, c *signer.Client, commitments map[string]string) (string, error) {
 			return c.Round2(ctx, session, envelope, commitments)
 		},
 		aggregate: func(ctx context.Context, c *signer.Client, commitments, shares map[string]string) (string, error) {
@@ -159,15 +163,37 @@ func (co *Coordinator) Sign(ctx context.Context, envelope string) (*Result, erro
 
 // job is what differs between signing a transaction and an authorization entry.
 type job struct {
-	round2    func(ctx context.Context, c *signer.Client, commitments map[string]string) (share string, err error)
+	round2    func(ctx context.Context, session string, c *signer.Client, commitments map[string]string) (share string, err error)
 	aggregate func(ctx context.Context, c *signer.Client, commitments, shares map[string]string) (signed string, err error)
 }
 
-// run relays both rounds and returns the signed artefact and the participants.
-func (co *Coordinator) run(ctx context.Context, session string, j job) (string, []string, error) {
-	chosen, err := co.round1(ctx, session)
+// run relays both rounds, retrying with a fresh session and excluding any
+// signer that failed round 2 with a non-refusal error, up to MaxAttempts.
+func (co *Coordinator) run(ctx context.Context, j job) (string, string, []string, error) {
+	maxAttempts := max(co.MaxAttempts, 1)
+	excluded := map[string]bool{}
+	var lastSession string
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		session := newSession()
+		lastSession = session
+		signed, ids, failedIDs, err := co.runOnce(ctx, session, excluded, j)
+		if err == nil || len(failedIDs) == 0 {
+			return session, signed, ids, err
+		}
+		for _, id := range failedIDs {
+			excluded[id] = true
+		}
+		if ctx.Err() != nil || attempt+1 >= maxAttempts || len(co.Members)-len(excluded) < co.Threshold {
+			return session, "", nil, err
+		}
+	}
+	return lastSession, "", nil, ErrNotEnoughSigners
+}
+
+func (co *Coordinator) runOnce(ctx context.Context, session string, excluded map[string]bool, j job) (string, []string, []string, error) {
+	chosen, err := co.round1(ctx, session, excluded)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	commitments := map[string]string{}
 	ids := make([]string, 0, len(chosen))
@@ -180,12 +206,13 @@ func (co *Coordinator) run(ctx context.Context, session string, j job) (string, 
 	refusals := map[string][]string{}
 	var mu sync.Mutex
 	var failures []error
+	var failedIDs []string
 	var wg sync.WaitGroup
 	for _, c := range chosen {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			share, err := j.round2(ctx, c.member.Client, commitments)
+			share, err := j.round2(ctx, session, c.member.Client, commitments)
 			mu.Lock()
 			defer mu.Unlock()
 			var refused *signer.RefusedError
@@ -193,6 +220,7 @@ func (co *Coordinator) run(ctx context.Context, session string, j job) (string, 
 			case errors.As(err, &refused):
 				refusals[c.member.Info.Identifier] = refused.Violations
 			case err != nil:
+				failedIDs = append(failedIDs, c.member.Info.Identifier)
 				failures = append(failures, err)
 			default:
 				shares[c.member.Info.Identifier] = share
@@ -201,29 +229,32 @@ func (co *Coordinator) run(ctx context.Context, session string, j job) (string, 
 	}
 	wg.Wait()
 	if len(refusals) > 0 {
-		return "", nil, &RefusedError{Refusals: refusals}
+		return "", nil, nil, &RefusedError{Refusals: refusals}
 	}
 	if len(failures) > 0 {
-		return "", nil, fmt.Errorf("round 2: %w", errors.Join(failures...))
+		return "", nil, failedIDs, fmt.Errorf("round 2: %w", errors.Join(failures...))
 	}
 
 	signed, err := j.aggregate(ctx, chosen[0].member.Client, commitments, shares)
 	if errors.Is(err, ErrInvalidAggregate) {
-		return "", nil, err
+		return "", nil, nil, err
 	}
 	if err != nil {
-		return "", nil, fmt.Errorf("aggregate: %w", err)
+		return "", nil, nil, fmt.Errorf("aggregate: %w", err)
 	}
-	return signed, ids, nil
+	return signed, ids, nil, nil
 }
 
-// round1 asks every member for commitments and keeps the first Threshold, by identifier.
-func (co *Coordinator) round1(ctx context.Context, session string) ([]commitment, error) {
+// round1 asks every non-excluded member for commitments and keeps the first Threshold, by identifier.
+func (co *Coordinator) round1(ctx context.Context, session string, excluded map[string]bool) ([]commitment, error) {
 	var mu sync.Mutex
 	var got []commitment
 	var failures []error
 	var wg sync.WaitGroup
 	for _, m := range co.Members {
+		if excluded[m.Info.Identifier] {
+			continue
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

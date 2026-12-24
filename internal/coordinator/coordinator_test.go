@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Use-Tessera/tessera-coordinator/internal/audit"
@@ -107,5 +108,89 @@ func TestRejectsGarbageEnvelopes(t *testing.T) {
 	co, _ := newCoordinator(t, tr, group(t, tr))
 	if _, err := co.Sign(context.Background(), "not-xdr"); !errors.Is(err, coordinator.ErrBadEnvelope) {
 		t.Fatalf("want ErrBadEnvelope, got %v", err)
+	}
+}
+
+func TestRetriesRound2TimeoutWithAnotherSubset(t *testing.T) {
+	tr := load(t)
+	var r1s0, r1s1, r1s2 atomic.Int32
+	clients := group(t, tr,
+		behaviour{Round1Calls: &r1s0},
+		behaviour{Online: true, TimeoutRound2: true, Round1Calls: &r1s1},
+		behaviour{Round1Calls: &r1s2},
+	)
+	co, path := newCoordinator(t, tr, clients)
+
+	res, err := co.Sign(context.Background(), tr.Envelope)
+	if err != nil {
+		t.Fatalf("expected retry with another subset to succeed, got %v", err)
+	}
+	if res.Hash != tr.Aggregate.Hash || res.Envelope != tr.Aggregate.Envelope {
+		t.Fatal("result does not match verified aggregate")
+	}
+	if len(res.Signers) != 2 || res.Signers[0] != tr.Signers[0].Identifier || res.Signers[1] != tr.Signers[2].Identifier {
+		t.Fatalf("expected fallback subset {1, 3}, got %v", res.Signers)
+	}
+	if r1s1.Load() != 1 {
+		t.Fatalf("expected failed signer 2 to be excluded after 1 round-1 call, got %d", r1s1.Load())
+	}
+	if r1s0.Load() != 2 || r1s2.Load() != 2 {
+		t.Fatalf("expected fresh round-1 session on retry (2 calls each), got s0=%d s2=%d", r1s0.Load(), r1s2.Load())
+	}
+	recs, err := audit.Read(path)
+	if err != nil || len(recs) != 1 || recs[0].Outcome != "signed" {
+		t.Fatalf("audit: %v %+v", err, recs)
+	}
+}
+
+func TestRetriesAuthRound2TimeoutWithAnotherSubset(t *testing.T) {
+	tr := load(t)
+	clients := testsigner.AuthGroup(t, tr,
+		behaviour{TimeoutRound2: true},
+		behaviour{Online: true},
+		behaviour{},
+	)
+	co, _ := newCoordinator(t, tr, clients)
+
+	res, err := co.SignAuth(context.Background(), tr.Auth.Entry, tr.Auth.LatestLedger)
+	if err != nil {
+		t.Fatalf("expected SignAuth retry with subset {2, 3} to succeed, got %v", err)
+	}
+	if len(res.Signers) != 2 || res.Signers[0] != tr.Signers[1].Identifier || res.Signers[1] != tr.Signers[2].Identifier {
+		t.Fatalf("expected fallback subset {2, 3}, got %v", res.Signers)
+	}
+}
+
+func TestRefusalsAreNeverRetried(t *testing.T) {
+	tr := load(t)
+	var r1s0, r1s1, r1s2 atomic.Int32
+	clients := group(t, tr,
+		behaviour{Round1Calls: &r1s0},
+		behaviour{Online: true, Refuse: []string{"policy violation"}, Round1Calls: &r1s1},
+		behaviour{Round1Calls: &r1s2},
+	)
+	co, _ := newCoordinator(t, tr, clients)
+
+	_, err := co.Sign(context.Background(), tr.Envelope)
+	var refused *coordinator.RefusedError
+	if !errors.As(err, &refused) {
+		t.Fatalf("want RefusedError without retry, got %v", err)
+	}
+	if r1s0.Load() != 1 || r1s1.Load() != 1 || r1s2.Load() != 1 {
+		t.Fatalf("refusal must never trigger a retry session, got round1 calls %d/%d/%d", r1s0.Load(), r1s1.Load(), r1s2.Load())
+	}
+}
+
+func TestRound2RetryHonoursMaxAttemptsAndThresholdExhaustion(t *testing.T) {
+	tr := load(t)
+	co, _ := newCoordinator(t, tr, group(t, tr, behaviour{}, behaviour{Online: true, TimeoutRound2: true}, behaviour{}))
+	co.MaxAttempts = 1
+	if _, err := co.Sign(context.Background(), tr.Envelope); err == nil {
+		t.Fatal("expected failure when MaxAttempts=1")
+	}
+
+	co2, _ := newCoordinator(t, tr, group(t, tr, behaviour{TimeoutRound2: true}, behaviour{Online: true, TimeoutRound2: true}, behaviour{}))
+	if _, err := co2.Sign(context.Background(), tr.Envelope); err == nil {
+		t.Fatal("expected failure when fewer than threshold healthy signers remain")
 	}
 }
