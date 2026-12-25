@@ -38,12 +38,11 @@ func (co *Coordinator) SignAuth(ctx context.Context, entry string, latestLedger 
 	if err != nil {
 		return nil, err
 	}
-	session := newSession()
 	ctx, cancel := context.WithTimeout(ctx, co.Timeout)
 	defer cancel()
 
-	signed, ids, err := co.run(ctx, session, job{
-		round2: func(ctx context.Context, c *signer.Client, commitments map[string]string) (string, error) {
+	session, signed, ids, err := co.run(ctx, job{
+		round2: func(ctx context.Context, session string, c *signer.Client, commitments map[string]string) (string, error) {
 			return c.Round2Auth(ctx, session, entry, latestLedger, commitments)
 		},
 		aggregate: func(ctx context.Context, c *signer.Client, commitments, shares map[string]string) (string, error) {
