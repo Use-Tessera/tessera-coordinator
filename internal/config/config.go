@@ -30,11 +30,12 @@ type TLS struct {
 
 // Config is coordinator.toml.
 type Config struct {
-	Listen      string `toml:"listen"`
-	Network     string `toml:"network"`
-	RPC         string `toml:"rpc"`
-	AuditLog    string `toml:"audit_log"`
-	APITokenEnv string `toml:"api_token_env"`
+	Listen           string `toml:"listen"`
+	Network          string `toml:"network"`
+	RPC              string `toml:"rpc"`
+	AuditLog         string `toml:"audit_log"`
+	APITokenEnv      string `toml:"api_token_env"`
+	OperatorTokenEnv string `toml:"operator_token_env"`
 	// SessionTimeout bounds one signing session, both rounds included.
 	SessionTimeout Duration `toml:"session_timeout"`
 	Signers        []Signer `toml:"signer"`

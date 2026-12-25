@@ -8,21 +8,24 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Use-Tessera/tessera-coordinator/internal/audit"
 	"github.com/Use-Tessera/tessera-coordinator/internal/coordinator"
 	"github.com/Use-Tessera/tessera-coordinator/internal/submit"
 )
 
 // Server serves one coordinator.
 type Server struct {
-	Coordinator *coordinator.Coordinator
-	Submitter   *submit.Client // nil disables ?submit
-	Token       string         // required bearer token; empty disables auth
-	Log         *slog.Logger
-	Metrics     Metrics
-	Idempotency Idempotency // zero value: keys kept 24 h, at most 10,000
+	Coordinator   *coordinator.Coordinator
+	Submitter     *submit.Client // nil disables ?submit
+	Token         string         // required bearer token; empty disables auth
+	OperatorToken string         // required bearer token for /v1/audit; empty disables /v1/audit
+	Log           *slog.Logger
+	Metrics       Metrics
+	Idempotency   Idempotency // zero value: keys kept 24 h, at most 10,000
 }
 
 // Handler returns the routes.
@@ -30,6 +33,7 @@ type Server struct {
 //	GET  /healthz
 //	GET  /metrics
 //	GET  /v1/group
+//	GET  /v1/audit      ?after=<seq>&limit=100
 //	POST /v1/sign       {"envelope": "<base64 XDR>", "submit": false}
 //	POST /v1/authorize  {"auth_entry": "<base64 XDR>", "latest_ledger": 0}
 //
@@ -46,10 +50,11 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("GET /v1/group", s.auth(s.group))
+	mux.HandleFunc("GET /v1/audit", s.operatorAuth(s.auditLog))
 	mux.HandleFunc("POST /v1/sign", s.auth(s.Idempotency.wrap(s.sign)))
 	mux.HandleFunc("POST /v1/authorize", s.auth(s.Idempotency.wrap(s.authorize)))
 	mux.Handle("GET /metrics", &s.Metrics)
-	routes := map[string]bool{"/healthz": true, "/metrics": true, "/v1/group": true, "/v1/sign": true, "/v1/authorize": true}
+	routes := map[string]bool{"/healthz": true, "/metrics": true, "/v1/group": true, "/v1/audit": true, "/v1/sign": true, "/v1/authorize": true}
 	return s.observe(mux, routes)
 }
 
@@ -64,6 +69,69 @@ func (s *Server) auth(next http.HandlerFunc) http.HandlerFunc {
 		}
 		next(w, r)
 	}
+}
+
+func (s *Server) operatorAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		given, hasBearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !hasBearer || given == "" {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing or wrong bearer token"})
+			return
+		}
+		if s.OperatorToken != "" && subtle.ConstantTimeCompare([]byte(given), []byte(s.OperatorToken)) == 1 {
+			next(w, r)
+			return
+		}
+		if s.Token != "" && subtle.ConstantTimeCompare([]byte(given), []byte(s.Token)) == 1 {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "operator token required"})
+			return
+		}
+		if s.OperatorToken == "" {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "operator token is not configured"})
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing or wrong bearer token"})
+	}
+}
+
+const (
+	defaultAuditLimit = 100
+	maxAuditLimit     = 1_000
+)
+
+func (s *Server) auditLog(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var after uint64
+	if raw := q.Get("after"); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "after must be a non-negative integer"})
+			return
+		}
+		after = v
+	}
+	limit := defaultAuditLimit
+	if raw := q.Get("limit"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > maxAuditLimit {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "limit must be between 1 and 1000"})
+			return
+		}
+		limit = v
+	}
+	var log *audit.Log
+	if s.Coordinator != nil {
+		log = s.Coordinator.Audit
+	}
+	page, err := log.Page(after, limit)
+	if err != nil {
+		if s.Log != nil {
+			s.Log.Error("reading audit log failed", "err", err)
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "reading audit log failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) group(w http.ResponseWriter, _ *http.Request) {

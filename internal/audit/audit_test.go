@@ -40,3 +40,33 @@ func TestChainSurvivesReopenAndDetectsTampering(t *testing.T) {
 		}
 	}
 }
+
+func TestPageSlicesAndVerifiesFullChain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	l, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if empty, err := l.Page(0, 10); err != nil || !empty.Verified || len(empty.Records) != 0 || empty.HasMore {
+		t.Fatalf("empty log: %+v, %v", empty, err)
+	}
+	for range 5 {
+		if _, err := l.Append(Record{Time: time.Unix(1, 0).UTC(), TxHash: "aa", Outcome: "signed"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p1, err := l.Page(0, 2)
+	if err != nil || !p1.Verified || !p1.HasMore || len(p1.Records) != 2 || p1.Records[0].Seq != 1 || p1.Records[1].Seq != 2 {
+		t.Fatalf("first page: %+v, %v", p1, err)
+	}
+	p3, err := l.Page(4, 2)
+	if err != nil || !p3.Verified || p3.HasMore || len(p3.Records) != 1 || p3.Records[0].Seq != 5 {
+		t.Fatalf("final page: %+v, %v", p3, err)
+	}
+	raw, _ := os.ReadFile(path)
+	_ = os.WriteFile(path, []byte(strings.Replace(string(raw), `"signed"`, `"refused"`, 1)), 0o600)
+	broken, err := l.Page(2, 2)
+	if err != nil || broken.Verified || broken.VerifyError == "" || len(broken.Records) != 2 {
+		t.Fatalf("tampered earlier record must fail verification even on later page: %+v, %v", broken, err)
+	}
+}

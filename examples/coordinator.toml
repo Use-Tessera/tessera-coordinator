@@ -12,6 +12,10 @@ audit_log = "audit.jsonl"
 # Bearer token applications must send. Unset only for local experiments.
 api_token_env = "TESSERA_API_TOKEN"
 
+# Bearer token operators must send to read /v1/audit. Optional; /v1/audit is
+# disabled until this is set.
+# operator_token_env = "TESSERA_OPERATOR_TOKEN"
+
 # Longest one signing session may take, both rounds included. Default 20s.
 # session_timeout = "20s"
 

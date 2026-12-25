@@ -112,11 +112,15 @@ func serve(args []string) error {
 	if err != nil {
 		return err
 	}
+	operatorToken, err := config.Env(cfg.OperatorTokenEnv)
+	if err != nil {
+		return err
+	}
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 	if token == "" {
 		logger.Warn("no api_token_env configured: anyone who can reach the coordinator can request signatures")
 	}
-	s := &api.Server{Coordinator: co, Token: token, Log: logger}
+	s := &api.Server{Coordinator: co, Token: token, OperatorToken: operatorToken, Log: logger}
 	if cfg.RPC != "" {
 		s.Submitter = submit.New(cfg.RPC)
 	}

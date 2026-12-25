@@ -115,8 +115,8 @@ func TestEnv(t *testing.T) {
 }
 
 func TestSessionTimeout(t *testing.T) {
-	c, err := Load(write(t, "session_timeout = \"45s\"\n"+valid))
-	if err != nil || c.SessionTimeout.Duration != 45*time.Second {
+	c, err := Load(write(t, "session_timeout = \"45s\"\noperator_token_env = \"OP_TOKEN\"\n"+valid))
+	if err != nil || c.SessionTimeout.Duration != 45*time.Second || c.OperatorTokenEnv != "OP_TOKEN" {
 		t.Fatal(c, err)
 	}
 }

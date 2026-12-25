@@ -64,6 +64,7 @@ than `threshold` are reachable.
 | `POST /v1/sign` | `{"envelope": "<base64 XDR>", "submit": false}` → `{"hash", "envelope", "signers", "session"}`; with `submit`, also `"submission": {"status", "ledger"}` |
 | `POST /v1/authorize` | `{"auth_entry": "<base64 XDR>", "latest_ledger": 0}` → `{"hash", "auth_entry", "signers", "session", "latest_ledger"}` |
 | `GET /v1/group` | Account, threshold, network, and each signer's identifier and policy hash |
+| `GET /v1/audit` | `?after=<seq>&limit=100` → `{"records", "verified", "has_more"}` (requires `$operator_token_env`) |
 | `GET /healthz` | Liveness |
 | `GET /metrics` | Prometheus counters by route and status |
 
